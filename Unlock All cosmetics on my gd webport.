@@ -1,0 +1,102 @@
+(async function() {
+    window.gd_js_persist_save = function() {};
+    const req = indexedDB.open('gdwasm_saves', 1);
+
+    req.onsuccess = (e) => {
+        const db = e.target.result;
+        const tx = db.transaction('files', 'readonly');
+
+        tx.objectStore('files').get('AppData/CCGameManager.dat').onsuccess = async (res) => {
+            if (!res.target.result) {
+                console.error("❌ Fichier CCGameManager.dat introuvable ! Lance une partie ou change une option d'abord.");
+                return;
+            }
+
+            // 1. Décodage XOR (11) + Base64 URL-safe
+            const raw = new Uint8Array(res.target.result);
+            let b64 = '';
+            for (let i = 0; i < raw.length; i++) {
+                const c = raw[i] ^ 11;
+                if (c !== 0 && c !== 10 && c !== 13) b64 += String.fromCharCode(c);
+            }
+            b64 = b64.replace(/-/g, '+').replace(/_/g, '/');
+            while (b64.length % 4 !== 0) b64 += '=';
+
+            const binStr = atob(b64);
+            const gzBytes = new Uint8Array(binStr.length);
+            for (let i = 0; i < binStr.length; i++) gzBytes[i] = binStr.charCodeAt(i);
+
+            // 2. Décompression Gzip
+            const ds = new DecompressionStream('gzip');
+            const writer = ds.writable.getWriter();
+            writer.write(gzBytes);
+            writer.close();
+            let xml = new TextDecoder().decode(await new Response(ds.readable).arrayBuffer());
+
+            // 3. Génération des clés valueKeeper (CORRIGÉ)
+            const prefixes = [
+                'i_',          // Cubes
+                'ship_',       // Ships
+                'ball_',       // Balls
+                'bird_',       // UFOs
+                'dart_',       // Waves
+                'robot_',      // Robots
+                'spider_',     // Spiders
+                'swing_',      // Swings (2.2)
+                'jetpack_',    // Jetpacks (2.2)
+                'special_',    // Trails (traînées)
+                'shipstreak_', // Ship Trails
+                'death_',      // Death Effects
+                'c0_',         // Couleurs principales
+                'c1_',         // Couleurs secondaires
+                'c2_'          // Couleurs Glow (2.2)
+            ];
+
+            let unlocks = '<k>glow</k><s>1</s>'; // Débloque l'option Glow
+
+            for (let i = 1; i <= 500; i++) {
+                for (const p of prefixes) {
+                    const key = `${p}${i}`;
+                    // Évite les doublons si la clé existe déjà dans le XML
+                    if (!xml.includes(`<k>${key}</k>`)) {
+                        unlocks += `<k>${key}</k><s>1</s>`;
+                    }
+                }
+            }
+
+            // 4. Injection sécurisée dans le XML
+            if (xml.includes('<k>valueKeeper</k><d>')) {
+                xml = xml.replace('<k>valueKeeper</k><d>', '<k>valueKeeper</k><d>' + unlocks);
+            } else if (xml.includes('<k>valueKeeper</k><d />')) {
+                xml = xml.replace('<k>valueKeeper</k><d />', `<k>valueKeeper</k><d>${unlocks}</d>`);
+            } else {
+                // Si valueKeeper n'existe pas encore dans la sauvegarde
+                xml = xml.replace('</dict>', `<k>valueKeeper</k><d>${unlocks}</d></dict>`);
+            }
+
+            // 5. Recompression Gzip
+            const cs = new CompressionStream('gzip');
+            const cWriter = cs.writable.getWriter();
+            cWriter.write(new TextEncoder().encode(xml));
+            cWriter.close();
+            const newGzBytes = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+
+            // 6. Ré-encodage Base64 + XOR (11)
+            let newBinStr = '';
+            for (let i = 0; i < newGzBytes.length; i++) newBinStr += String.fromCharCode(newGzBytes[i]);
+            const newB64 = btoa(newBinStr).replace(/\+/g, '-').replace(/\//g, '_');
+
+            const finalBytes = new Uint8Array(newB64.length);
+            for (let i = 0; i < newB64.length; i++) finalBytes[i] = newB64.charCodeAt(i) ^ 11;
+
+            // 7. Sauvegarde dans IndexedDB
+            const writeTx = db.transaction('files', 'readwrite');
+            writeTx.objectStore('files').put(finalBytes, 'AppData/CCGameManager.dat');
+
+            writeTx.oncomplete = () => {
+                console.warn("✅ Tous les cosmétiques sont débloqués ! Rechargement...");
+                setTimeout(() => location.reload(), 500);
+            };
+        };
+    };
+})();
